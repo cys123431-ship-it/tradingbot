@@ -2247,32 +2247,49 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
         candidates
             .sort_by_key(|s| s.get("entry_type").and_then(|v| v.as_str()) == Some("CROSS_LATE"));
         let mut eff_skip: Option<String> = None;
-        if cfg.get("scan_scope").and_then(|v| v.as_str())
-            == Some(crate::strategy::config_tradfi::AUTO_SCOPE)
-        {
-            if let Some(th) = crate::strategy::config_tradfi::efficiency_threshold(&cfg) {
-                // Efficiency filter: only coins that moved straight in the entry
-                // direction; the most efficient first.
-                let before = candidates.len();
-                candidates.retain(|s| crate::strategy::config_tradfi::efficiency_ok(s, th));
+        let auto_scope = cfg.get("scan_scope").and_then(|v| v.as_str())
+            == Some(crate::strategy::config_tradfi::AUTO_SCOPE);
+        let eff_th = if self.variant == Variant::TradFi {
+            crate::strategy::config_tradfi::efficiency_threshold(&cfg)
+        } else {
+            None
+        };
+        let eff_list = crate::strategy::config_tradfi::efficiency_symbols_of(&cfg);
+        if let Some(th) = eff_th.filter(|_| auto_scope || !eff_list.is_empty()) {
+            // Efficiency filter: covered coins must have moved straight in the
+            // entry direction; coins outside the list pass unfiltered.
+            let before = candidates.len();
+            candidates.retain(|s| {
+                let market = s.get("market_id").and_then(|v| v.as_str()).unwrap_or("");
+                !crate::strategy::config_tradfi::efficiency_applies(&eff_list, market, auto_scope)
+                    || crate::strategy::config_tradfi::efficiency_ok(s, th)
+            });
+            if eff_list.is_empty() {
+                // whole auto universe filtered: the most efficient first
                 candidates.sort_by(|a, b| {
                     let ea = as_f64(a.get("efficiency")).unwrap_or(0.0).abs();
                     let eb = as_f64(b.get("efficiency")).unwrap_or(0.0).abs();
                     eb.partial_cmp(&ea).unwrap_or(std::cmp::Ordering::Equal)
                 });
-                if before > 0 && candidates.is_empty() {
-                    eff_skip = Some(format!(
-                        "EFFICIENCY_FILTER: 진입 조건 {before}종목 모두 효율 {th} 미만"
-                    ));
-                }
-            } else {
-                // /tradfi auto search: widest breakout of the close beyond the slow MA first.
+            } else if auto_scope {
                 candidates.sort_by(|a, b| {
                     breakout_width(b)
                         .partial_cmp(&breakout_width(a))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
             }
+            if before > 0 && candidates.is_empty() {
+                eff_skip = Some(format!(
+                    "EFFICIENCY_FILTER: 진입 조건 {before}종목 모두 효율 {th} 미만"
+                ));
+            }
+        } else if auto_scope {
+            // /tradfi auto search: widest breakout of the close beyond the slow MA first.
+            candidates.sort_by(|a, b| {
+                breakout_width(b)
+                    .partial_cmp(&breakout_width(a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
         }
         let crosses: Vec<String> = results
             .iter()

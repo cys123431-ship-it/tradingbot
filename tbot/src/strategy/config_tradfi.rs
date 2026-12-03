@@ -434,6 +434,35 @@ pub fn signed_efficiency(rows: &[[f64; 6]], now_ms: i64, span_ms: i64, bars: usi
     Some(if ret >= 0.0 { er } else { -er })
 }
 
+/// Coins the efficiency filter is limited to (user rule 2026-12-03). Empty =
+/// every auto-search candidate (the original behaviour). With coins listed,
+/// only those are filtered -- in auto search and as the pinned coin -- and
+/// every other coin enters without the filter.
+pub const EFF_SYMBOLS_MAX: usize = 20;
+
+pub fn efficiency_symbols_of(cfg: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(list) = cfg.get("efficiency_symbols").and_then(|v| v.as_array()) {
+        for v in list {
+            if let Some(s) = v.as_str().map(clean_symbol).filter(|s| !s.is_empty()) {
+                if !out.contains(&s) && out.len() < EFF_SYMBOLS_MAX {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// True when the efficiency filter covers `market_id` (`auto` = auto search).
+pub fn efficiency_applies(list: &[String], market_id: &str, auto: bool) -> bool {
+    if list.is_empty() {
+        auto
+    } else {
+        list.iter().any(|s| s == market_id)
+    }
+}
+
 /// Threshold in use, or None when the filter is off.
 pub fn efficiency_threshold(cfg: &Value) -> Option<f64> {
     let v = cfg
@@ -576,6 +605,8 @@ pub fn normalize_tradfi_config(raw: Option<&Value>) -> Value {
         map.insert("risk_sizing_enabled".into(), Value::Bool(risk_on));
         map.insert("auto_min_efficiency".into(), json!(min_eff));
         map.insert("efficiency_bars".into(), json!(eff_bars));
+        let eff_symbols = efficiency_symbols_of(&Value::Object(map.clone()));
+        map.insert("efficiency_symbols".into(), json!(eff_symbols));
         map.insert("risk_per_trade_pct".into(), json!(risk_pct));
         // the size is computed per trade: never raise it to the exchange minimum
         if risk_on {
@@ -802,6 +833,21 @@ mod tests {
             false
         )
         .is_none());
+    }
+
+    #[test]
+    fn efficiency_filter_symbol_list() {
+        assert!(efficiency_symbols_of(&normalize_tradfi_config(None)).is_empty());
+        let cfg = normalize_tradfi_config(Some(&json!({
+            "efficiency_symbols": ["ewy", "KORUUSDT", "ewy", "??", 5],
+        })));
+        let list = efficiency_symbols_of(&cfg);
+        assert_eq!(list, vec!["EWYUSDT".to_string(), "KORUUSDT".to_string()]);
+        assert!(efficiency_applies(&list, "KORUUSDT", false));
+        assert!(!efficiency_applies(&list, "ETHUSDT", true));
+        // empty list: auto search only, as before
+        assert!(efficiency_applies(&[], "ETHUSDT", true));
+        assert!(!efficiency_applies(&[], "ETHUSDT", false));
     }
 
     #[test]

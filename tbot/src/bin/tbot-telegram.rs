@@ -76,6 +76,10 @@ async fn main() -> Result<(), String> {
             "/tradfi 진입 MA 지정 (fast slow 긴MA)".to_string(),
         ),
         (
+            "tfeff".to_string(),
+            "효율 필터 적용 종목 (예: /tfeff EWY KORU)".to_string(),
+        ),
+        (
             "tfscan".to_string(),
             "추세 스크리닝 (보기만, 예: /tfscan 3m 100)".to_string(),
         ),

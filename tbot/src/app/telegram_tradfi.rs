@@ -106,6 +106,22 @@ fn risk_text(cfg: &Value) -> Option<String> {
     Some(format!("1회 손실 자본의 {pct}% (손절 2×ATR)"))
 }
 
+pub const EFF_SYMBOLS_PROMPT_HEAD: &str = "🎯 효율 필터 적용 종목";
+/// `pending_input` marker: the next plain text is the coin list.
+pub const PENDING_EFF_SYMBOLS: &str = "tf_eff_symbols";
+
+fn eff_symbols_prompt_text(cfg: &Value) -> String {
+    let list = config_tradfi::efficiency_symbols_of(cfg);
+    format!(
+        "{EFF_SYMBOLS_PROMPT_HEAD}\n지금: {}\n적용할 종목을 띄어쓰기로 이 채팅에 보내세요. 예: EWY KORU\n비우려면 전체 (그만두려면 취소). /tfeff EWY KORU 로도 바꿀 수 있습니다.\n목록이 있으면 그 종목만 효율 필터를 거치고(자동 탐색·지정 종목 모두), 나머지는 필터 없이 진입합니다.",
+        if list.is_empty() {
+            "자동 탐색 전체 (목록 없음)".to_string()
+        } else {
+            list.join(", ")
+        }
+    )
+}
+
 pub const EFF_BARS_PROMPT_HEAD: &str = "✏️ 효율 기간 직접 입력";
 /// `pending_input` marker: the next plain text is the efficiency window.
 pub const PENDING_EFF_BARS: &str = "tf_eff_bars";
@@ -614,16 +630,32 @@ pub fn tradfi_status_text(status: &Value) -> String {
         ),
         if auto_on(&cfg) {
             match config_tradfi::efficiency_threshold(&cfg) {
-                Some(th) => format!(
+                Some(th) if config_tradfi::efficiency_symbols_of(&cfg).is_empty() => format!(
                     "종목: 🔎 자동 탐색 ({AUTO_UNIVERSE_TEXT}, 최근 {}봉 효율 {th} 이상만, 효율 높은 순) · {bar} 마감 기준",
                     config_tradfi::efficiency_bars_of(&cfg)
                 ),
+                Some(_) => format!("종목: 🔎 자동 탐색 ({AUTO_UNIVERSE_TEXT}, 여럿이면 돌파 폭 큰 종목) · {bar} 마감 기준"),
                 None => format!("종목: 🔎 자동 탐색 ({AUTO_UNIVERSE_TEXT}, 여럿이면 돌파 폭 큰 종목) · {bar} 마감 기준"),
             }
         } else {
             format!("종목: {coin} (TradFi·코인 모두 가능) · {bar} 마감 기준")
         },
         format!("진입: {} — {}", align_text(&cfg), entry_mode_label(entry)),
+        match (
+            config_tradfi::efficiency_threshold(&cfg),
+            config_tradfi::efficiency_symbols_of(&cfg),
+        ) {
+            (Some(th), list) if !list.is_empty() => format!(
+                "효율 필터: 최근 {}봉 {th} 이상 · 적용 종목 {} (나머지는 필터 없음)",
+                config_tradfi::efficiency_bars_of(&cfg),
+                list.join(", ")
+            ),
+            (Some(th), _) => format!(
+                "효율 필터: 최근 {}봉 {th} 이상 · 자동 탐색 후보 전체",
+                config_tradfi::efficiency_bars_of(&cfg)
+            ),
+            (None, _) => "효율 필터: 끔".to_string(),
+        },
         exit_rule_text(&cfg),
         format!("수익잠금: {}", lock_text(&cfg)),
         guard_line(),
@@ -845,6 +877,13 @@ pub fn tradfi_keyboard(cfg: &Value, confirm: Option<(&str, &str)>) -> Value {
         "tf:effbars:custom",
     ));
     rows.push(bars_row);
+    let eff_list = config_tradfi::efficiency_symbols_of(cfg);
+    let eff_label = if eff_list.is_empty() {
+        "🎯 필터 적용 종목: 자동 탐색 전체".to_string()
+    } else {
+        format!("🎯 필터 적용 종목: {}개", eff_list.len())
+    };
+    rows.push(vec![markup_button(eff_label, "tf:effsym")]);
     rows.push(vec![
         markup_button(next_label, "tf:nx"),
         markup_button("🤝 수동 포지션 맡기기", "tf:adopt"),
@@ -1285,6 +1324,93 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
         )
     }
 
+    /// Store the coins the efficiency filter is limited to (empty = all).
+    async fn tf_set_eff_symbols(&self, list: Vec<String>) -> (String, Value) {
+        let cfg = fetch_config(self).await;
+        if let Err(e) = self.tf_set("efficiency_symbols", json!(list)).await {
+            return (engine_error_text(&e), tradfi_keyboard(&cfg, None));
+        }
+        let head = if list.is_empty() {
+            "🎯 효율 필터 적용 종목: 자동 탐색 전체\n목록을 비웠습니다. 효율 필터는 자동 탐색 후보 전체에 걸립니다 (지정 종목 모드에서는 걸리지 않음).".to_string()
+        } else {
+            format!(
+                "🎯 효율 필터 적용 종목: {}\n이 종목들만 효율 필터를 거칩니다 (자동 탐색·지정 종목 모두). 다른 종목은 필터 없이 진입합니다.",
+                list.join(", ")
+            )
+        };
+        let note = if config_tradfi::efficiency_threshold(&cfg).is_none() {
+            "\n(효율필터가 꺼져 있어 지금은 적용되지 않습니다. 효율 0.3↑ 등을 누르면 적용됩니다.)"
+        } else {
+            ""
+        };
+        let status_text = self.tf_status_text().await;
+        (
+            format!("{head}{note}\n\n{status_text}"),
+            self.tf_keyboard().await,
+        )
+    }
+
+    /// Coins typed after the 🎯 button or `/tfeff EWY KORU` (전체 = clear).
+    pub async fn tf_eff_symbols_from_text(&self, text: &str) -> (String, Value) {
+        let words: Vec<&str> = text
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words
+            .iter()
+            .any(|w| matches!(*w, "전체" | "all" | "ALL" | "비우기"))
+        {
+            return self.tf_set_eff_symbols(Vec::new()).await;
+        }
+        let mut list: Vec<String> = Vec::new();
+        let mut bad: Vec<String> = Vec::new();
+        for w in words {
+            match self
+                .tf_call("resolve_tradfi_any", json!({ "text": w }))
+                .await
+            {
+                Ok(v) => {
+                    let id = v["market_id"].as_str().unwrap_or("").to_string();
+                    if !id.is_empty() && !list.contains(&id) {
+                        list.push(id);
+                    }
+                }
+                Err(_) => bad.push(w.to_string()),
+            }
+        }
+        if !bad.is_empty() || list.is_empty() {
+            let cfg = fetch_config(self).await;
+            return (
+                format!(
+                    "❌ 종목을 찾지 못했습니다: {}\n예: /tfeff EWY KORU (비우려면 /tfeff 전체)",
+                    if bad.is_empty() {
+                        "(입력 없음)".to_string()
+                    } else {
+                        bad.join(", ")
+                    }
+                ),
+                tradfi_keyboard(&cfg, None),
+            );
+        }
+        list.truncate(config_tradfi::EFF_SYMBOLS_MAX);
+        self.tf_set_eff_symbols(list).await
+    }
+
+    /// `/tfeff [종목...]`; without coins it shows the current list.
+    pub async fn handle_tfeff(&self, chat_id: i64, args: &[String]) -> Vec<Outgoing> {
+        let (text, markup) = if args.is_empty() {
+            let cfg = fetch_config(self).await;
+            (eff_symbols_prompt_text(&cfg), tradfi_keyboard(&cfg, None))
+        } else {
+            self.tf_eff_symbols_from_text(&args.join(" ")).await
+        };
+        vec![Outgoing::Send {
+            chat_id,
+            text,
+            markup: Some(markup),
+        }]
+    }
+
     /// Bars typed after the ✏️ 직접 button of the efficiency window.
     pub async fn tf_eff_bars_from_text(&self, text: &str) -> (String, Value) {
         match text.trim().parse::<i64>() {
@@ -1587,6 +1713,12 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
             };
             let status_text = self.tf_status_text().await;
             return (format!("{head}\n\n{status_text}"), self.tf_keyboard().await);
+        }
+        if action == "effsym" {
+            return (eff_symbols_prompt_text(&cfg), tradfi_keyboard(&cfg, None));
+        }
+        if action == "effsym:all" {
+            return self.tf_set_eff_symbols(Vec::new()).await;
         }
         if action == "effbars:custom" {
             return (eff_bars_prompt_text(&cfg), tradfi_keyboard(&cfg, None));
@@ -2580,6 +2712,38 @@ mod tests {
         let sw = fake.config.lock().unwrap()[config_tradfi::NEXT_SWITCH_KEY].clone();
         assert_eq!(sw["ma_slow_period"], json!(120));
         assert_eq!(sw["ma_long_period"], json!(200));
+    }
+
+    #[tokio::test]
+    async fn efficiency_symbol_list() {
+        let fake = Fake::new();
+        *fake.resolve.lock().unwrap() =
+            Ok(json!({"market_id": "KORUUSDT", "ccxt_symbol": "KORU/USDT:USDT"}));
+        let b = bot(&fake);
+        let (text, _) = b.handle_tradfi_action("effsym").await;
+        assert!(text.starts_with(EFF_SYMBOLS_PROMPT_HEAD), "{text}");
+        assert!(text.contains("자동 탐색 전체"), "{text}");
+        let (text, kb) = b.tf_eff_symbols_from_text("koru, koru").await;
+        assert!(
+            text.starts_with("🎯 효율 필터 적용 종목: KORUUSDT"),
+            "{text}"
+        );
+        assert!(text.contains("효율필터가 꺼져 있어"), "{text}");
+        assert!(callbacks(&kb)
+            .iter()
+            .any(|(t, d)| t.contains("1개") && d == "tf:effsym"));
+        *fake.resolve.lock().unwrap() = Err("ValueError: NOT_FOUND".to_string());
+        let (text, _) = b.tf_eff_symbols_from_text("zzz").await;
+        assert!(text.starts_with("❌ 종목을 찾지 못했습니다: zzz"), "{text}");
+        let (text, _) = b.tf_eff_symbols_from_text("전체").await;
+        assert!(text.contains("자동 탐색 전체"), "{text}");
+        assert_eq!(
+            fake.sets(),
+            vec![
+                json!({"efficiency_symbols": ["KORUUSDT"]}),
+                json!({"efficiency_symbols": []}),
+            ]
+        );
     }
 
     #[tokio::test]

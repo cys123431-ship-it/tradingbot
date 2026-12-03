@@ -1174,6 +1174,13 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
                     chat_id,
                     crate::app::telegram_tradfi::PENDING_NEXT_MA.to_string(),
                 );
+            } else if data == "tf:effsym"
+                && text.starts_with(crate::app::telegram_tradfi::EFF_SYMBOLS_PROMPT_HEAD)
+            {
+                pending.insert(
+                    chat_id,
+                    crate::app::telegram_tradfi::PENDING_EFF_SYMBOLS.to_string(),
+                );
             } else if data == "tf:effbars:custom"
                 && text.starts_with(crate::app::telegram_tradfi::EFF_BARS_PROMPT_HEAD)
             {
@@ -1223,6 +1230,26 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
         };
         if pending.as_deref() == Some(crate::app::telegram_tradfi::PENDING_EXIT_MA) {
             return self.handle_pending_exit_ma(chat_id, text).await;
+        }
+        if pending.as_deref() == Some(crate::app::telegram_tradfi::PENDING_EFF_SYMBOLS) {
+            let trimmed = text.trim();
+            let cancel = matches!(trimmed, "취소" | "cancel" | "Cancel");
+            let (text, markup) = if cancel {
+                self.tradfi_screen().await
+            } else {
+                self.tf_eff_symbols_from_text(trimmed).await
+            };
+            if cancel || !text.starts_with("❌") {
+                self.pending_input
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&chat_id);
+            }
+            return vec![Outgoing::Send {
+                chat_id,
+                text,
+                markup: Some(markup),
+            }];
         }
         if pending.as_deref() == Some(crate::app::telegram_tradfi::PENDING_EFF_BARS) {
             let trimmed = text.trim();
@@ -1284,6 +1311,18 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
             }
             "tfcoin" => self.handle_tfcoin(chat_id, &args).await,
             "tfscan" => self.handle_tfscan(chat_id, &args).await,
+            "tfeff" => {
+                if args.is_empty() {
+                    self.pending_input
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            chat_id,
+                            crate::app::telegram_tradfi::PENDING_EFF_SYMBOLS.to_string(),
+                        );
+                }
+                self.handle_tfeff(chat_id, &args).await
+            }
             "tfma" => {
                 if args.is_empty() {
                     self.pending_input
@@ -1496,6 +1535,7 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
              /tfexit <기간> — /tradfi 청산 MA 지정, 2~120 자유 입력 (예: /tfexit 45)
              /tfma <fast> <slow> [긴MA] — /tradfi 진입 MA 지정 (예: /tfma 1 5 120)
              /tfscan [시간봉] [봉 수] — 한 방향으로 곧게 움직인 종목 스크리닝, 보기만 (예: /tfscan 3m 100)
+             /tfeff [종목...] — 효율 필터를 이 종목들에만 적용, 전체 = 목록 비우기 (예: /tfeff EWY KORU)
              /btcoptions — BTC 옵션 자동매매 메뉴 (바이낸스 유럽식 옵션, 매수 전용)\n\
              /options — 옵션 자동매매 메뉴 (멀티코인)\n\
              /exchange — 거래소/네트워크 전환 (바이낸스 테스트넷 · 메인넷, 구 /setup)\n\
