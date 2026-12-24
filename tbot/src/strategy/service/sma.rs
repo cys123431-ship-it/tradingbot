@@ -1146,6 +1146,12 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
             ) {
                 obj.insert("efficiency".to_string(), json!(eff));
             }
+            if let (Some(p), Some(obj)) = (
+                crate::strategy::config_tradfi::parkinson_pct(&rows, self.now_ms(), span),
+                value.as_object_mut(),
+            ) {
+                obj.insert("parkinson_pct".to_string(), json!(p));
+            }
         }
         Ok(value)
     }
@@ -2246,6 +2252,20 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
         // On-time crosses first; one-bar-late crosses keep their volume order after.
         candidates
             .sort_by_key(|s| s.get("entry_type").and_then(|v| v.as_str()) == Some("CROSS_LATE"));
+        let mut pk_skip: Option<String> = None;
+        if self.variant == Variant::TradFi {
+            if let Some(th) = crate::strategy::config_tradfi::pk_threshold(&cfg) {
+                // Parkinson filter: auto search and pinned coin alike; a
+                // candidate without a percentile (too few bars) is dropped.
+                let before = candidates.len();
+                candidates.retain(|s| crate::strategy::config_tradfi::pk_ok(s, th));
+                if before > 0 && candidates.is_empty() {
+                    pk_skip = Some(format!(
+                        "PARKINSON_FILTER: 진입 조건 {before}종목 모두 변동성 하위 {th}% 아님"
+                    ));
+                }
+            }
+        }
         let mut eff_skip: Option<String> = None;
         let auto_scope = cfg.get("scan_scope").and_then(|v| v.as_str())
             == Some(crate::strategy::config_tradfi::AUTO_SCOPE);
@@ -2290,6 +2310,10 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
                     .partial_cmp(&breakout_width(a))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+        }
+        // the Parkinson skip text takes precedence over the efficiency one
+        if let Some(text) = pk_skip {
+            eff_skip = Some(text);
         }
         let crosses: Vec<String> = results
             .iter()

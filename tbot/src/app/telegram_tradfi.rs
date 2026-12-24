@@ -656,6 +656,13 @@ pub fn tradfi_status_text(status: &Value) -> String {
             ),
             (None, _) => "효율 필터: 끔".to_string(),
         },
+        match config_tradfi::pk_threshold(&cfg) {
+            Some(th) => format!(
+                "변동성 필터: 파킨슨 하위 {th}%만 진입 (최근 {}봉 기준)",
+                config_tradfi::PK_WINDOW
+            ),
+            None => "변동성 필터: 끔".to_string(),
+        },
         exit_rule_text(&cfg),
         format!("수익잠금: {}", lock_text(&cfg)),
         guard_line(),
@@ -853,6 +860,19 @@ pub fn tradfi_keyboard(cfg: &Value, confirm: Option<(&str, &str)>) -> Value {
             format!("tf:eff:{c}"),
         ));
     }
+    let pk = config_tradfi::pk_threshold(cfg)
+        .map(|v| v as i64)
+        .unwrap_or(0);
+    let mut pk_row = vec![markup_button(mark(pk == 0, "변동성필터 끔"), "tf:pk:0")];
+    for (i, c) in config_tradfi::PK_CHOICES.iter().enumerate() {
+        let label = if i == 0 {
+            format!("변동성 하위{c}%")
+        } else {
+            format!("하위{c}%")
+        };
+        pk_row.push(markup_button(mark(pk == *c, &label), format!("tf:pk:{c}")));
+    }
+    rows.push(pk_row);
     rows.push(eff_row);
     let eff_bars = config_tradfi::efficiency_bars_of(cfg) as i64;
     let mut bars_row: Vec<Value> = config_tradfi::EFF_BARS_CHOICES
@@ -1687,6 +1707,26 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
                 format!("🚪 청산MA 없음: 반대 배열이 새로 생기면 청산합니다 (반대 진입 없음).\n\n{status_text}"),
                 self.tf_keyboard().await,
             );
+        }
+        if let Some(rest) = action.strip_prefix("pk:") {
+            let v: i64 = rest.trim().parse().unwrap_or(0);
+            let v = if config_tradfi::PK_CHOICES.contains(&v) {
+                v
+            } else {
+                0
+            };
+            if let Err(e) = self.tf_set("pk_filter_pct", json!(v)).await {
+                return (engine_error_text(&e), tradfi_keyboard(&cfg, None));
+            }
+            let head = if v > 0 {
+                format!(
+                    "🌊 변동성 필터: 하위 {v}%\n진입 조건을 맞춘 종목 중, 파킨슨 변동성(최근 20봉 고가·저가 폭)이 그 종목의 최근 500봉 중 하위 {v}% 안일 때만 진입합니다 (꼬리 털기 없이 차분할 때). 자동 탐색·지정 종목 모두 적용, 다음 봉 마감부터.\n백테스트(4시간봉·코인 10개·5년): 하위 25%에서 연수익 +18%→+26%, 최대낙폭 34%→15%. 1시간봉 이하에서는 효과 없었음."
+                )
+            } else {
+                "🌊 변동성 필터: 끔".to_string()
+            };
+            let status_text = self.tf_status_text().await;
+            return (format!("{head}\n\n{status_text}"), self.tf_keyboard().await);
         }
         if let Some(rest) = action.strip_prefix("eff:") {
             let v: f64 = rest.parse().unwrap_or(0.0);
@@ -2773,6 +2813,28 @@ mod tests {
             vec![
                 json!({"efficiency_bars": 20}),
                 json!({"efficiency_bars": 25})
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn parkinson_filter_buttons() {
+        let fake = Fake::new();
+        let b = bot(&fake);
+        let (text, kb) = b.handle_tradfi_action("pk:25").await;
+        assert!(text.starts_with("🌊 변동성 필터: 하위 25%"), "{text}");
+        assert!(callbacks(&kb)
+            .iter()
+            .any(|(t, d)| t.starts_with("✅") && d == "tf:pk:25"));
+        let (text, _) = b.handle_tradfi_action("pk:0").await;
+        assert!(text.starts_with("🌊 변동성 필터: 끔"), "{text}");
+        b.handle_tradfi_action("pk:9").await;
+        assert_eq!(
+            fake.sets(),
+            vec![
+                json!({"pk_filter_pct": 25}),
+                json!({"pk_filter_pct": 0}),
+                json!({"pk_filter_pct": 0}),
             ]
         );
     }

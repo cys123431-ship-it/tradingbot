@@ -488,6 +488,127 @@ pub fn efficiency_ok(signal: &Value, threshold: f64) -> bool {
     }
 }
 
+/// Parkinson volatility filter: a candidate is kept only when the current
+/// PK (last PK_BARS closed bars) sits in the lowest `th` percent of the
+/// previous PK_WINDOW PK values of the same coin. 0 = off.
+pub const PK_CHOICES: &[i64] = &[20, 25, 30];
+pub const PK_BARS: usize = 20;
+pub const PK_WINDOW: usize = 500;
+
+/// Percentile (0..=100, ties count half) of the latest closed-bar Parkinson
+/// volatility among the PK_WINDOW values right before it (past only).
+pub fn parkinson_pct(rows: &[[f64; 6]], now_ms: i64, span_ms: i64) -> Option<f64> {
+    let closed: Vec<&[f64; 6]> = rows
+        .iter()
+        .filter(|r| span_ms <= 0 || r[0] as i64 + span_ms <= now_ms)
+        .collect();
+    let need = PK_BARS + PK_WINDOW;
+    if closed.len() < need {
+        return None;
+    }
+    let mut sq: Vec<f64> = Vec::with_capacity(need);
+    for r in &closed[closed.len() - need..] {
+        let (high, low) = (r[2], r[3]);
+        if !(high > 0.0 && low > 0.0) || !high.is_finite() || !low.is_finite() {
+            return None;
+        }
+        let x = (high / low).ln();
+        sq.push(x * x);
+    }
+    let denom = 4.0 * std::f64::consts::LN_2;
+    // PK of the window ending at index `end` (inclusive, PK_BARS bars).
+    let pk = |end: usize| -> f64 {
+        let sum: f64 = sq[end + 1 - PK_BARS..=end].iter().sum();
+        (sum / PK_BARS as f64 / denom).sqrt()
+    };
+    let current = pk(need - 1);
+    let tol = current.abs() * 1e-12;
+    let (mut below, mut equal) = (0usize, 0usize);
+    for end in (PK_BARS - 1)..(need - 1) {
+        let v = pk(end);
+        if (v - current).abs() <= tol {
+            equal += 1;
+        } else if v < current {
+            below += 1;
+        }
+    }
+    Some(100.0 * (below as f64 + 0.5 * equal as f64) / PK_WINDOW as f64)
+}
+
+/// Threshold in use, or None when the Parkinson filter is off.
+pub fn pk_threshold(cfg: &Value) -> Option<f64> {
+    cfg.get("pk_filter_pct")
+        .and_then(|v| v.as_i64())
+        .filter(|v| PK_CHOICES.contains(v))
+        .map(|v| v as f64)
+}
+
+/// True when `signal` carries a Parkinson percentile at or below `th`.
+pub fn pk_ok(signal: &Value, th: f64) -> bool {
+    signal
+        .get("parkinson_pct")
+        .and_then(|v| v.as_f64())
+        .map(|p| p <= th)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod pk_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// PK_WINDOW head bars, then PK_BARS tail bars of the other width.
+    fn bars(wide_head: bool) -> Vec<[f64; 6]> {
+        (0..PK_BARS + PK_WINDOW)
+            .map(|i| {
+                let tail = i >= PK_WINDOW;
+                let wide = if tail { !wide_head } else { wide_head };
+                let (h, l) = if wide { (101.0, 99.0) } else { (100.01, 99.99) };
+                [i as f64 * 1000.0, 100.0, h, l, 100.0, 1.0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parkinson_filter_rules() {
+        // (a) default: off, candle_history 260
+        let cfg = normalize_tradfi_config(Some(&json!({})));
+        assert_eq!(pk_threshold(&cfg), None);
+        assert_eq!(cfg["candle_history"].as_f64(), Some(260.0));
+        // (b) 25 -> on, candle_history 600
+        let cfg = normalize_tradfi_config(Some(&json!({"pk_filter_pct": 25})));
+        assert_eq!(pk_threshold(&cfg), Some(25.0));
+        assert_eq!(cfg["candle_history"].as_f64(), Some(600.0));
+        let cfg = normalize_tradfi_config(Some(&json!({"pk_filter_pct": "30"})));
+        assert_eq!(pk_threshold(&cfg), Some(30.0));
+        // (c) outside the choices -> off
+        let cfg = normalize_tradfi_config(Some(&json!({"pk_filter_pct": 7})));
+        assert_eq!(pk_threshold(&cfg), None);
+        assert_eq!(cfg["candle_history"].as_f64(), Some(260.0));
+
+        // (d) percentile
+        let rows = bars(true);
+        assert_eq!(parkinson_pct(&rows[..rows.len() - 1], 0, 0), None);
+        let low = parkinson_pct(&rows, 0, 0).expect("enough bars");
+        assert!(low < 5.0, "{low}");
+        let high = parkinson_pct(&bars(false), 0, 0).expect("enough bars");
+        assert!(high > 95.0, "{high}");
+        // the still-open last bar is not counted -> 519 closed -> None
+        let now = rows.len() as i64 * 1000 - 1;
+        assert_eq!(parkinson_pct(&rows, now, 1000), None);
+        let mut bad = bars(true);
+        bad[510][3] = 0.0;
+        assert_eq!(parkinson_pct(&bad, 0, 0), None);
+
+        // (e) pk_ok boundaries
+        assert!(pk_ok(&json!({"parkinson_pct": 25.0}), 25.0));
+        assert!(pk_ok(&json!({"parkinson_pct": 0.0}), 20.0));
+        assert!(!pk_ok(&json!({"parkinson_pct": 25.1}), 25.0));
+        assert!(!pk_ok(&json!({"side": "LONG"}), 30.0));
+        assert!(!pk_ok(&json!({"parkinson_pct": "10"}), 30.0));
+    }
+}
+
 /// Keys of the retired -50% halt, dropped from stored configs.
 const RETIRED_KEYS: &[&str] = &["drawdown_base_equity", "drawdown_halt_until_ms"];
 
@@ -564,6 +685,15 @@ pub fn normalize_tradfi_config(raw: Option<&Value>) -> Value {
         })
         .filter(|v| EFFICIENCY_CHOICES.iter().any(|c| (c - v).abs() < 1e-9))
         .unwrap_or(0.0);
+    let pk_pct = supplied
+        .get("pk_filter_pct")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .filter(|v| PK_CHOICES.contains(v))
+        .unwrap_or(0);
     let risk_pct = i64_of(supplied.get("risk_per_trade_pct"))
         .filter(|p| RISK_CHOICES.contains(p))
         .unwrap_or(DEFAULT_RISK_PCT);
@@ -604,6 +734,12 @@ pub fn normalize_tradfi_config(raw: Option<&Value>) -> Value {
         map.insert("auto_scan".into(), Value::Bool(auto_scan));
         map.insert("risk_sizing_enabled".into(), Value::Bool(risk_on));
         map.insert("auto_min_efficiency".into(), json!(min_eff));
+        map.insert("pk_filter_pct".into(), json!(pk_pct));
+        if pk_pct != 0 {
+            // PK_BARS + PK_WINDOW (520) closed bars are needed; overrides
+            // the 260 set by apply_fixed above.
+            map.insert("candle_history".into(), json!(600));
+        }
         map.insert("efficiency_bars".into(), json!(eff_bars));
         let eff_symbols = efficiency_symbols_of(&Value::Object(map.clone()));
         map.insert("efficiency_symbols".into(), json!(eff_symbols));
