@@ -924,3 +924,17 @@ async fn opposite_alignment_after_a_stop_out_opens_the_other_side() {
     assert_eq!(r["action"], json!("entered"), "{r}");
     assert_eq!(trade_of(&h, false)["side"], json!("SHORT"));
 }
+
+/// A signal dropped by the volatility filter tells the user why ("최근 판단"
+/// reads the last SKIP event), for a pinned coin and for auto search.
+#[tokio::test]
+async fn filtered_signal_leaves_a_skip_event() {
+    let root = temp_dir("tradfi_pk_skip");
+    // 205 bars: no percentile yet, so the filter drops the signal
+    let h = cross_harness(&root, false, json!({"pk_filter_pct": 25}));
+    let r = h.run().await;
+    assert_eq!(r["action"], json!("skip"), "{r}");
+    // what the Telegram status screen shows as "최근 판단"
+    let text = h.service.status().await.unwrap()["last_skip"].to_string();
+    assert!(text.contains("PARKINSON_FILTER"), "{text}");
+}

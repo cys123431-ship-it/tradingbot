@@ -2399,6 +2399,18 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
         }
         self.save_state(network, mode, state)?;
         if candidates.is_empty() {
+            // A filter dropped a real signal: the status screen reads SKIP events.
+            if let Some(text) = eff_skip.as_ref() {
+                let ledger = self.ledger(network)?;
+                ledger.lock().unwrap().event(
+                    "SKIP",
+                    Map::from_iter([
+                        ("mode".to_string(), Value::String(mode.to_string())),
+                        ("network".to_string(), Value::String(network.to_string())),
+                        ("skip_reason".to_string(), Value::String(text.clone())),
+                    ]),
+                );
+            }
             let reason = eff_skip.unwrap_or_else(|| "NO_SIGNAL".to_string());
             return Ok(json!({"action": "skip", "reason": reason}));
         }
