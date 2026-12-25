@@ -203,7 +203,18 @@ fn auto_on(cfg: &Value) -> bool {
     py_truthy(cfg_get(cfg, "auto_scan"))
 }
 
-const AUTO_UNIVERSE_TEXT: &str = "24h 거래대금 100M USDT 이상 코인·주식, 스테이블·원자재 제외";
+fn auto_crypto_only(cfg: &Value) -> bool {
+    py_truthy(cfg_get(cfg, "auto_crypto_only"))
+}
+
+/// What the auto search looks at, for the chosen scope.
+fn auto_universe_text(cfg: &Value) -> &'static str {
+    if auto_crypto_only(cfg) {
+        "24h 거래대금 100M USDT 이상 코인만, 주식·스테이블·원자재 제외"
+    } else {
+        "24h 거래대금 100M USDT 이상 코인·주식, 스테이블·원자재 제외"
+    }
+}
 
 fn current_coin(cfg: &Value) -> String {
     cfg_get(cfg, "single_symbol")
@@ -629,13 +640,14 @@ pub fn tradfi_status_text(status: &Value) -> String {
             if has_credentials { "있음" } else { "없음" }
         ),
         if auto_on(&cfg) {
+            let universe = auto_universe_text(&cfg);
             match config_tradfi::efficiency_threshold(&cfg) {
                 Some(th) if config_tradfi::efficiency_symbols_of(&cfg).is_empty() => format!(
-                    "종목: 🔎 자동 탐색 ({AUTO_UNIVERSE_TEXT}, 최근 {}봉 효율 {th} 이상만, 효율 높은 순) · {bar} 마감 기준",
+                    "종목: 🔎 자동 탐색 ({universe}, 최근 {}봉 효율 {th} 이상만, 효율 높은 순) · {bar} 마감 기준",
                     config_tradfi::efficiency_bars_of(&cfg)
                 ),
-                Some(_) => format!("종목: 🔎 자동 탐색 ({AUTO_UNIVERSE_TEXT}, 여럿이면 돌파 폭 큰 종목) · {bar} 마감 기준"),
-                None => format!("종목: 🔎 자동 탐색 ({AUTO_UNIVERSE_TEXT}, 여럿이면 돌파 폭 큰 종목) · {bar} 마감 기준"),
+                Some(_) => format!("종목: 🔎 자동 탐색 ({universe}, 여럿이면 돌파 폭 큰 종목) · {bar} 마감 기준"),
+                None => format!("종목: 🔎 자동 탐색 ({universe}, 여럿이면 돌파 폭 큰 종목) · {bar} 마감 기준"),
             }
         } else {
             format!("종목: {coin} (TradFi·코인 모두 가능) · {bar} 마감 기준")
@@ -923,6 +935,11 @@ pub fn tradfi_keyboard(cfg: &Value, confirm: Option<(&str, &str)>) -> Value {
         ),
         markup_button("🪙 종목 변경", "tf:coin"),
         markup_button("📊 새로고침", "tf:status"),
+    ]);
+    let crypto_only = auto_crypto_only(cfg);
+    rows.push(vec![
+        markup_button(mark(crypto_only, "🔎 탐색: 코인만"), "tf:autokind:crypto"),
+        markup_button(mark(!crypto_only, "🔎 탐색: 코인+주식"), "tf:autokind:all"),
     ]);
     rows.push(vec![
         markup_button("📘 규칙", "tf:rules"),
@@ -1872,6 +1889,30 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
                 self.tf_keyboard().await,
             );
         }
+        if action == "autokind:crypto" || action == "autokind:all" {
+            let only = action == "autokind:crypto";
+            if let Err(e) = self.tf_set("auto_crypto_only", json!(only)).await {
+                return (engine_error_text(&e), tradfi_keyboard(&cfg, None));
+            }
+            let mut tail = String::from(if holding(&fetch_status(self).await) {
+                "보유 중인 포지션은 그대로 관리하고, 청산된 뒤 다음 진입부터 적용됩니다."
+            } else {
+                "다음 봉 마감부터 적용됩니다."
+            });
+            if !auto_on(&cfg) {
+                tail = "자동 탐색이 꺼져 있어 지금은 적용되지 않습니다. 🔎 자동 탐색을 켜면 적용됩니다.".to_string();
+            }
+            let head = if only {
+                "🔎 자동 탐색 범위: 코인만 (주식 제외)"
+            } else {
+                "🔎 자동 탐색 범위: 코인+주식"
+            };
+            let status_text = self.tf_status_text().await;
+            return (
+                format!("{head}\n{tail}\n\n{status_text}"),
+                self.tf_keyboard().await,
+            );
+        }
         if action == "auto:on" || action == "auto:off" {
             let on = action == "auto:on";
             if let Err(e) = self.tf_set("auto_scan", json!(on)).await {
@@ -1885,7 +1926,8 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
             };
             let head = if on {
                 format!(
-                    "🔎 자동 종목 탐색: 켬\n{AUTO_UNIVERSE_TEXT} 종목 중 {} 마감봉에 진입 조건(롱·숏)을 맞춘 종목에 진입합니다. 여럿이면 종가가 slow MA를 가장 크게 넘은 종목. 지정 종목({})은 무시합니다.{tail}",
+                    "🔎 자동 종목 탐색: 켬\n{} 종목 중 {} 마감봉에 진입 조건(롱·숏)을 맞춘 종목에 진입합니다. 여럿이면 종가가 slow MA를 가장 크게 넘은 종목. 지정 종목({})은 무시합니다.{tail}",
+                    auto_universe_text(&cfg),
                     timeframe_label(&timeframe_of(&cfg)),
                     current_coin(&cfg)
                 )
@@ -2127,7 +2169,7 @@ fn tradfi_rules_text(cfg: &Value) -> String {
     [
         "📘 /tradfi 규칙 (TradFi 정배열)".to_string(),
         format!("· 종목: {coin} · 바이낸스 TradFi 무기한(금·원유·미국주식 등)과 일반 코인 무기한 모두 가능 (/tfcoin BTC)"),
-        format!("· 🔎 자동 탐색: 켜면 지정 종목 대신 {AUTO_UNIVERSE_TEXT} 종목 전체에서 마감봉 진입 조건을 맞춘 종목에 진입 (한 번에 1개, 여럿이면 돌파 폭 큰 종목). 보유 중에 켜고 끄면 그 포지션이 청산된 뒤부터 적용"),
+        format!("· 🔎 자동 탐색: 켜면 지정 종목 대신 {} 종목 전체에서 마감봉 진입 조건을 맞춘 종목에 진입 (한 번에 1개, 여럿이면 돌파 폭 큰 종목). 보유 중에 켜고 끄면 그 포지션이 청산된 뒤부터 적용", auto_universe_text(cfg)),
         "· 거래소: 바이낸스 메인넷 전용 (테스트넷·업비트 불가)".to_string(),
         format!("· 봉: {bar} 마감 기준 (메뉴에서 1분봉~1일봉 중 하나 선택)"),
         String::new(),
@@ -2921,6 +2963,37 @@ mod tests {
                 json!({"risk_sizing_enabled": true, "risk_per_trade_pct": 3}),
                 json!({"risk_sizing_enabled": false}),
                 json!({"risk_sizing_enabled": true, "risk_per_trade_pct": 3}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_search_scope_buttons() {
+        let fake = Fake::new();
+        fake.config.lock().unwrap()["auto_scan"] = json!(true);
+        let b = bot(&fake);
+        let (text, _) = b.handle_tradfi_action("status").await;
+        assert!(text.contains("이상 코인·주식"), "{text}");
+        let (text, kb) = b.handle_tradfi_action("autokind:crypto").await;
+        assert!(text.contains("코인만 (주식 제외)"), "{text}");
+        assert!(text.contains("이상 코인만, 주식"), "{text}");
+        assert!(callbacks(&kb)
+            .iter()
+            .any(|(t, d)| t.starts_with("✅") && d == "tf:autokind:crypto"));
+        let stored = fake.config.lock().unwrap().clone();
+        let kept = config_tradfi::normalize_tradfi_config(Some(&stored));
+        assert_eq!(kept["auto_crypto_only"], json!(true)); // survives the clean-up
+        fake.config.lock().unwrap()["auto_scan"] = json!(false);
+        let (text, kb) = b.handle_tradfi_action("autokind:all").await;
+        assert!(text.contains("자동 탐색이 꺼져 있어"), "{text}");
+        assert!(callbacks(&kb)
+            .iter()
+            .any(|(t, d)| t.starts_with("✅") && d == "tf:autokind:all"));
+        assert_eq!(
+            fake.sets(),
+            vec![
+                json!({"auto_crypto_only": true}),
+                json!({"auto_crypto_only": false})
             ]
         );
     }

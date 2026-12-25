@@ -690,6 +690,23 @@ async fn auto_search_universe_filters_by_volume_and_kind() {
         .map(|(_, m, _)| m)
         .collect();
     assert_eq!(ids, vec!["ETHUSDT".to_string(), "NVDAUSDT".to_string()]);
+    // crypto only, right after the scan above (no stale list), and back
+    for (only, want) in [
+        (true, vec!["ETHUSDT"]),
+        (false, vec!["ETHUSDT", "NVDAUSDT"]),
+    ] {
+        h.cfg.lock().unwrap()["auto_crypto_only"] = json!(only);
+        let cfg = h.service.config();
+        let ids: Vec<String> = h
+            .service
+            .scan_universe("mainnet", &cfg)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, m, _)| m)
+            .collect();
+        assert_eq!(ids, want, "auto_crypto_only={only}");
+    }
     // testnet: TradFi contracts drop out
     let test = build_variant(&h, "testnet", Variant::TradFi);
     let ids: Vec<String> = test

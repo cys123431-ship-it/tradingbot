@@ -673,6 +673,8 @@ pub fn normalize_tradfi_config(raw: Option<&Value>) -> Value {
     // alignment (close only), the profit lock or the emergency stop.
     let exit_off = bool_of(supplied.get("exit_ma_off"), false);
     let auto_scan = bool_of(supplied.get("auto_scan"), false);
+    // auto search over crypto only (user request 2026-12-25); off = crypto + equities
+    let auto_crypto_only = bool_of(supplied.get("auto_crypto_only"), false);
     let risk_on = bool_of(supplied.get("risk_sizing_enabled"), true);
     let eff_bars = i64_of(supplied.get("efficiency_bars"))
         .filter(|n| eff_bars_allowed(*n))
@@ -732,6 +734,7 @@ pub fn normalize_tradfi_config(raw: Option<&Value>) -> Value {
         map.insert("align_slow_enabled".into(), Value::Bool(align_slow));
         map.insert("exit_ma_off".into(), Value::Bool(exit_off));
         map.insert("auto_scan".into(), Value::Bool(auto_scan));
+        map.insert("auto_crypto_only".into(), Value::Bool(auto_crypto_only));
         map.insert("risk_sizing_enabled".into(), Value::Bool(risk_on));
         map.insert("auto_min_efficiency".into(), json!(min_eff));
         map.insert("pk_filter_pct".into(), json!(pk_pct));

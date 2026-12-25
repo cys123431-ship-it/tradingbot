@@ -516,7 +516,8 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
 
     /// /tradfi auto search: every active USDT perpetual with at least
     /// `auto_min_quote_volume` 24h quote volume that `auto_market_ok` allows
-    /// (crypto + TradFi equities; TradFi only on mainnet), by volume.
+    /// (crypto + TradFi equities; TradFi only on mainnet), by volume. With
+    /// `auto_crypto_only` every TradFi contract is left out.
     pub async fn tradfi_auto_universe(
         &self,
         network: &str,
@@ -525,7 +526,13 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
         use crate::strategy::config_tradfi as tf;
         let min_volume =
             as_f64(cfg.get("auto_min_quote_volume")).unwrap_or(tf::AUTO_MIN_QUOTE_VOLUME);
-        let cache_key = format!("{network}:{}", tf::AUTO_SCOPE);
+        let crypto_only = cfg.get("auto_crypto_only").and_then(|v| v.as_bool()) == Some(true);
+        // separate cache per choice: a toggle takes effect on the next scan
+        let cache_key = format!(
+            "{network}:{}{}",
+            tf::AUTO_SCOPE,
+            if crypto_only { ":crypto" } else { "" }
+        );
         if let Some(cached) = self.universe_cache.lock().unwrap().get(&cache_key).cloned() {
             let ts = cached.get(0).and_then(|v| v.as_i64()).unwrap_or(0);
             if self.now_ms() - ts < UNIVERSE_TTL_MS {
@@ -563,7 +570,7 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
                 continue;
             }
             let tradfi = coinselect::market_is_tradifi_perpetual(symbol, Some(&market_value));
-            if tradfi && !tradfi_allowed {
+            if tradfi && (crypto_only || !tradfi_allowed) {
                 continue;
             }
             let underlying = market
