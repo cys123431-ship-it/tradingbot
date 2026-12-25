@@ -74,6 +74,8 @@ pub struct MultiFake {
     pub user_trades: Mutex<Vec<Value>>,
     pub leverage: Mutex<u32>,
     pub margin_type: Mutex<String>,
+    /// Orders fill but the position is not visible yet (API lag).
+    pub hide_positions_after_fill: Mutex<bool>,
 }
 
 impl MultiFake {
@@ -135,6 +137,7 @@ impl MultiFake {
             user_trades: Mutex::new(Vec::new()),
             leverage: Mutex::new(3),
             margin_type: Mutex::new("isolated".to_string()),
+            hide_positions_after_fill: Mutex::new(false),
         };
         // keep the inner state in sync (some paths read it directly)
         let info = s.info.clone();
@@ -371,6 +374,9 @@ impl FuturesExchange for MultiFake {
         &self,
         symbols: Option<Vec<String>>,
     ) -> Result<Vec<Value>, ExchangeError> {
+        if *self.hide_positions_after_fill.lock().unwrap() {
+            return Ok(Vec::new());
+        }
         let mut rows: Vec<Value> = Vec::new();
         {
             let positions = self.positions.lock().unwrap();

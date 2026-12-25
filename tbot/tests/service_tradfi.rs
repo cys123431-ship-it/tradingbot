@@ -784,3 +784,143 @@ async fn trend_scan_ranks_the_auto_universe() {
     assert!(e0 >= e1 && (0.0..=1.0).contains(&e0));
     assert!(h.fake.orders.lock().unwrap().is_empty());
 }
+
+// ------------------------------------------------- review 2026-12-25
+
+/// The recommended setup: close crosses SMA120, cross entries, no exit MA.
+fn cross_harness(root: &std::path::Path, live: bool, extra: Value) -> ScopeHarness {
+    let mut coins = Map::new();
+    coins.insert("ETHUSDT".to_string(), coin(700.0, 86_000.0, 3_000.0, &[]));
+    let mut cfg = vec![
+        ("scan_scope".to_string(), json!("single")),
+        ("single_symbol".to_string(), json!("ETHUSDT")),
+        ("timeframe".to_string(), json!("1h")),
+        ("align_slow_enabled".to_string(), json!(false)),
+        ("ma_fast_period".to_string(), json!(1)),
+        ("ma_slow_period".to_string(), json!(120)),
+        ("exit_ma_off".to_string(), json!(true)),
+    ];
+    for (k, v) in extra.as_object().unwrap() {
+        cfg.retain(|(ck, _)| ck != k);
+        cfg.push((k.clone(), v.clone()));
+    }
+    let mut h = ScopeHarness::new(root, coins, live, cfg);
+    h.service = build_variant(&h, "mainnet", Variant::TradFi);
+    h
+}
+
+fn trade_of(h: &ScopeHarness, live: bool) -> Value {
+    let mode = if live { "LIVE" } else { "DRY_RUN" };
+    let state = h.service.load_state("mainnet", mode).unwrap();
+    state.get("trade").cloned().unwrap_or(Value::Null)
+}
+
+/// Closes the next 1h bar of ETH at `close` and runs one cycle.
+async fn next_close(h: &mut ScopeHarness, close: f64) -> Value {
+    h.fake.add_bar("ETHUSDT", close);
+    h.advance_ms(H1);
+    h.run().await
+}
+
+/// Paper trading must work before any deposit: an empty real account falls
+/// back to the paper balance.
+#[tokio::test]
+async fn paper_trading_enters_with_an_empty_account() {
+    let root = temp_dir("tradfi_paper_empty");
+    let h = cross_harness(&root, false, json!({}));
+    h.fake.inner.state.lock().unwrap().wallet = 0.0;
+    let r = h.run().await;
+    assert_eq!(r["action"], json!("entered"), "{r}");
+    assert!(h.fake.orders.lock().unwrap().is_empty());
+}
+
+/// The opposite alignment only closes, in paper exactly as in live.
+#[tokio::test]
+async fn opposite_alignment_closes_only_in_paper_and_live() {
+    for live in [true, false] {
+        let root = temp_dir(&format!("tradfi_close_only_{live}"));
+        let mut h = cross_harness(&root, live, json!({"risk_sizing_enabled": false}));
+        let r = h.run().await;
+        assert_eq!(r["action"], json!("entered"), "live={live} {r}");
+        let r = next_close(&mut h, 2_950.0).await;
+        assert_eq!(r["action"], json!("exited"), "live={live} {r}");
+        assert!(trade_of(&h, live).is_null(), "live={live}");
+        // the consumed cross does not open the other side afterwards
+        let r = h.run().await;
+        assert_ne!(r["action"], json!("entered"), "live={live} {r}");
+        assert!(trade_of(&h, live).is_null(), "live={live}");
+    }
+}
+
+/// The exit MA closes a paper position as it closes a live one.
+#[tokio::test]
+async fn exit_ma_closes_in_paper_and_live() {
+    for live in [true, false] {
+        let root = temp_dir(&format!("tradfi_exit_ma_{live}"));
+        let mut h = cross_harness(
+            &root,
+            live,
+            json!({"risk_sizing_enabled": false, "exit_ma_off": false, "exit_ma_period": 20}),
+        );
+        let r = h.run().await;
+        assert_eq!(r["action"], json!("entered"), "live={live} {r}");
+        for i in 1..=20 {
+            let r = next_close(&mut h, 3_036.0 + f64::from(i)).await;
+            assert_eq!(r["action"], json!("managed"), "live={live} {r}");
+        }
+        // below SMA20, still above SMA120
+        let r = next_close(&mut h, 3_040.0).await;
+        assert_eq!(r["action"], json!("exited"), "live={live} {r}");
+        assert!(trade_of(&h, live).is_null(), "live={live}");
+    }
+}
+
+/// A fill that is confirmed only by the next reconciliation keeps the 2xATR
+/// stop its size was computed for.
+#[tokio::test]
+async fn recovered_entry_keeps_the_atr_stop() {
+    let normal = temp_dir("tradfi_recover_normal");
+    let h = cross_harness(&normal, true, json!({}));
+    assert_eq!(h.run().await["action"], json!("entered"));
+    let expected = trade_of(&h, true);
+    assert_eq!(expected["risk_stop"], json!(true), "{expected}");
+
+    let root = temp_dir("tradfi_recover_lag");
+    let h = cross_harness(&root, true, json!({}));
+    *h.fake.hide_positions_after_fill.lock().unwrap() = true;
+    let r = h.run().await;
+    assert_eq!(r["action"], json!("reconcile"), "{r}");
+    *h.fake.hide_positions_after_fill.lock().unwrap() = false;
+    h.run().await;
+    let trade = trade_of(&h, true);
+    let qty = |t: &Value| t["quantity"].as_str().unwrap().parse::<f64>().unwrap();
+    assert!(approx(qty(&trade), qty(&expected)), "{trade}");
+    assert_eq!(trade["risk_stop"], json!(true), "{trade}");
+    assert_eq!(trade["stop_price"], expected["stop_price"], "{trade}");
+}
+
+/// After the ATR stop (not the opposite alignment) closed a LONG, the next
+/// opposite alignment is unused, so it does open a SHORT.
+#[tokio::test]
+async fn opposite_alignment_after_a_stop_out_opens_the_other_side() {
+    let root = temp_dir("tradfi_after_stop");
+    let mut h = cross_harness(&root, false, json!({}));
+    assert_eq!(h.run().await["action"], json!("entered"));
+    let stop: f64 = trade_of(&h, false)["stop_price"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let t = h.now_ms + 60_000;
+    h.fake.inner.state.lock().unwrap().m1 =
+        vec![json!([t, 3_000.0, 3_000.0, stop - 1.0, stop - 0.5, 1.0])];
+    h.advance_ms(180_000);
+    let r = h.run().await;
+    assert_eq!(r["trade"]["exit_reason"], json!("RISK_STOP"), "{r}");
+    h.fake.inner.state.lock().unwrap().m1 = vec![];
+    h.fake.add_bar("ETHUSDT", 2_950.0);
+    h.advance_ms(H1 - 180_000);
+    let r = h.run().await;
+    assert_eq!(r["action"], json!("entered"), "{r}");
+    assert_eq!(trade_of(&h, false)["side"], json!("SHORT"));
+}

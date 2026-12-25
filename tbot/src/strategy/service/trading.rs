@@ -547,6 +547,14 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
                 decision.get("quantity").unwrap_or(&Value::Null),
             )),
         );
+        // the stop distance the size was computed for, for a later recovery
+        pending.insert(
+            "risk_stop_distance".into(),
+            decision
+                .get("risk_stop_distance")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
         self.set_phase(network, mode, state, ENTRY_SUBMITTED, {
             let mut e = Map::new();
             e.insert("pending_entry".into(), Value::Object(pending));
@@ -641,6 +649,13 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
                 Value::String(str_of_value(
                     decision.get("quantity").unwrap_or(&Value::Null),
                 )),
+            );
+            pending.insert(
+                "risk_stop_distance".into(),
+                decision
+                    .get("risk_stop_distance")
+                    .cloned()
+                    .unwrap_or(Value::Null),
             );
             let last_err = format!(
                 "ENTRY_UNCONFIRMED: {} {}",
@@ -1504,6 +1519,13 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
                 let mut decision = Map::new();
                 let (fee_rate, _) = self.taker_fee_rate(network, cfg, &market).await?;
                 decision.insert("fee_rate".into(), Value::String(fee_rate));
+                decision.insert(
+                    "risk_stop_distance".into(),
+                    pending_map
+                        .get("risk_stop_distance")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
                 let tid = pending_map
                     .get("client_order_id")
                     .and_then(|v| v.as_str())

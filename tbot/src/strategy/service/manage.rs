@@ -1681,7 +1681,10 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
             .evaluate_new_bar(network, cfg, mode, state, Some(&trade_ref))
             .await?;
         let raw_signal = signal;
-        let signal = self.opposite_signal(cfg, &trade_ref, raw_signal.as_ref());
+        // Same order as live: the exit line first, then the opposite signal.
+        let signal = self
+            .custom_exit_signal(cfg, &trade_ref, raw_signal.as_ref())
+            .or_else(|| self.opposite_signal(cfg, &trade_ref, raw_signal.as_ref()));
         if signal.is_none() && self.stop_ma_hit(&trade_ref, raw_signal.as_ref()) {
             let price = match self.premium_index(network, &market).await {
                 Ok(map) => py_f(map.get("mark_price"), 0.0),
@@ -1716,6 +1719,23 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
             } else {
                 price * (1.0 + slip)
             };
+            // Close-only exits never open the other side (as in reverse_live).
+            let custom = sig.get("entry_type").and_then(|v| v.as_str()) == Some("CUSTOM_EXIT");
+            if custom || py_truthy(sig.get("close_only")) {
+                if custom {
+                    if let Some(t) = state.get_mut("trade").and_then(|v| v.as_object_mut()) {
+                        t.insert(
+                            "custom_exit_kind".to_string(),
+                            sig.get("exit_kind").cloned().unwrap_or(Value::Null),
+                        );
+                    }
+                }
+                let reason = if custom { CUSTOM_MA_EXIT } else { CROSS_EXIT };
+                let price = crate::store::ledger::py_float_repr(price);
+                return self
+                    .finalize_paper(network, cfg, state, &price, reason, now)
+                    .await;
+            }
             self.finalize_paper(
                 network,
                 cfg,

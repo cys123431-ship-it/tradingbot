@@ -499,9 +499,13 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
                 available = py_f(usdt.get("free"), wallet);
                 equity = wallet;
             }
-            return Ok((wallet, available, equity, "exchange"));
+            // Paper trading before any deposit: size on the paper balance
+            // below instead of 0 (which would skip every entry).
+            if mode == TRADING_MODE_LIVE || wallet > 0.0 {
+                return Ok((wallet, available, equity, "exchange"));
+            }
         }
-        if mode == TRADING_MODE_LIVE {
+        if mode == TRADING_MODE_LIVE && !self.has_credentials(network) {
             return Err(ServiceError::new("RuntimeError", "API_KEYS_MISSING"));
         }
         let ledger = self.ledger(network)?;
