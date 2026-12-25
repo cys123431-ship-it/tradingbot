@@ -7,8 +7,8 @@ use serde_json::{json, Map, Value};
 
 use crate::app::ipc::EngineApi;
 use crate::app::telegram_bot::{
-    adopt_error_text, adopt_summary, cfg_get, format_g, lock_table, markup_button, py_n, Outgoing,
-    TelegramBot,
+    adopt_error_text, adopt_summary, cfg_get, format_g, kst, lock_table, markup_button, py_n,
+    Outgoing, TelegramBot,
 };
 use crate::strategy::config_tradfi;
 
@@ -529,44 +529,30 @@ fn holding(status: &Value) -> bool {
     py_truthy(status.get("state").and_then(|s| s.get("trade")))
 }
 
-/// Lenient ledger event text: kind + message/detail.
+/// Ledger SIGNAL/SKIP event -> "SOLUSDT LONG 신호 (12-25 19:03)" or the skip
+/// reason. Reads the fields the engine writes (`skip_reason`, `market_id`, `side`).
 fn event_text(v: &Value) -> Option<String> {
     if !py_truthy(Some(v)) {
         return None;
     }
-    let mut out = String::new();
-    if let Some(kind) = v.get("kind").and_then(|k| k.as_str()) {
-        if !kind.is_empty() {
-            out.push_str(kind);
-        }
-    }
-    let mut found = false;
-    for key in ["message", "detail"] {
-        if let Some(seg) = v.get(key) {
-            let text = value_display(seg);
-            if !text.is_empty() && text != "None" {
-                if !out.is_empty() {
-                    out.push_str(": ");
-                }
-                out.push_str(&text);
-                found = true;
-                break;
-            }
-        }
-    }
-    if out.is_empty() && !found {
-        return None;
-    }
-    for key in ["ts", "created_at"] {
-        if let Some(seg) = v.get(key) {
-            let text = value_display(seg);
-            if !text.is_empty() && text != "None" {
-                let short: String = text.chars().take(19).collect();
-                return Some(format!("{out} ({short})"));
-            }
-        }
-    }
-    Some(out)
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim();
+    let reason = get("skip_reason");
+    let (side, market) = (get("side"), get("market_id"));
+    let what = if let Some(rest) = reason.strip_prefix("NO_SIGNAL") {
+        format!("신호 없음{rest}")
+    } else if let Some(rest) = reason
+        .strip_prefix("PARKINSON_FILTER: ")
+        .or_else(|| reason.strip_prefix("EFFICIENCY_FILTER: "))
+    {
+        format!("건너뜀 — {rest}")
+    } else if !reason.is_empty() {
+        format!("건너뜀 — {reason}")
+    } else if !side.is_empty() {
+        format!("{market} {side} 신호").trim().to_string()
+    } else {
+        "신호 없음".to_string()
+    };
+    Some(format!("{what} ({})", kst(v.get("ts"))))
 }
 
 fn trade_text(trade: &Value) -> String {

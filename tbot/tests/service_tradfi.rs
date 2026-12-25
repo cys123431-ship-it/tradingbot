@@ -954,4 +954,15 @@ async fn filtered_signal_leaves_a_skip_event() {
     // what the Telegram status screen shows as "최근 판단"
     let text = h.service.status().await.unwrap()["last_skip"].to_string();
     assert!(text.contains("PARKINSON_FILTER"), "{text}");
+    let screen = tbot::app::telegram_tradfi::tradfi_status_text(&h.service.status().await.unwrap());
+    let line = screen.lines().find(|l| l.starts_with("최근 판단")).unwrap();
+    assert!(line.contains("변동성 하위 25% 아님"), "{line}");
+
+    // a signal that passes is shown with its coin and side
+    let root = temp_dir("tradfi_signal_line");
+    let h = cross_harness(&root, false, json!({}));
+    h.run().await;
+    let screen = tbot::app::telegram_tradfi::tradfi_status_text(&h.service.status().await.unwrap());
+    let line = screen.lines().find(|l| l.starts_with("최근 신호")).unwrap();
+    assert!(line.contains("ETHUSDT LONG 신호 ("), "{line}");
 }
