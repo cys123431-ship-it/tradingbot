@@ -17,11 +17,30 @@ from btc_ema_pullback.ledger import trading_day_bounds
 from btc_ma_cross.config import normalize_btc_ma_cross_config
 from btc_ma_cross_plus import normalize_ma_cross_config
 
+def _tradfi_config(raw):
+    """/tradfi lives only in the Rust bot: just the fields this snapshot shows."""
+    slow = raw.get("ma_slow_period") or 5
+    long_ = raw.get("ma_long_period") or 120
+    try:
+        slow, long_ = int(slow), int(long_)
+    except (TypeError, ValueError):
+        slow, long_ = 5, 120
+    return {
+        **raw,
+        "scan_scope": "tradfi_auto" if raw.get("auto_scan") else "single",
+        "timeframe": raw.get("timeframe") or "4h",
+        "entry_mode": raw.get("entry_mode") or "cross",
+        "ma_text": f"{raw.get('ma_fast_period') or 1}/{slow}"
+        + (f"/{long_}" if raw.get("align_slow_enabled", True) else ""),
+    }
+
+
 STRATEGIES = (
     # (config key, runtime subdir, normalizer)
     ("btc_ma_cross", "btc_ma_cross", normalize_btc_ma_cross_config),
     ("ma_cross", "ma_cross", normalize_ma_cross_config),
     ("btc_ema_pullback", "btc_ema_pullback", normalize_btc_pullback_config),
+    ("tradfi_ma", "tradfi_ma", _tradfi_config),
 )
 DECISION_EVENTS = {"SIGNAL", "SKIP", "ORDER", "EXIT", "FAILSAFE", "PROFIT_LOCK", "ERROR"}
 
@@ -60,12 +79,55 @@ def _read_db(path, mode, day_start, day_end):
         except (TypeError, ValueError):
             state = {}
         trades = [dict(r) for r in conn.execute(
-            "SELECT exit_time, side, net_pnl, exit_reason, extra FROM trades "
+            "SELECT exit_time, side, gross_pnl, commission, funding, net_pnl, exit_reason, entry_price, "
+            "exit_price, extra FROM trades "
             "WHERE mode=? AND status='CLOSED' ORDER BY exit_time", (mode,))]
     finally:
         conn.close()
     today = [t for t in trades if day_start.isoformat() <= str(t.get("exit_time") or "") < day_end.isoformat()]
     return (state if isinstance(state, dict) else {}), today, trades
+
+
+def trade_stats(trades):
+    """Where the money went: long/short split, costs, exit reasons, worst streak."""
+    def total(rows, key):
+        return round(sum(_num(t.get(key)) or 0.0 for t in rows), 6)
+
+    def group(rows):
+        nets = [_num(t.get("net_pnl")) or 0.0 for t in rows]
+        wins, losses = [n for n in nets if n > 0], [n for n in nets if n < 0]
+        return {
+            "trades": len(rows),
+            "wins": len(wins),
+            "net": round(sum(nets), 6),
+            "avg_win": round(sum(wins) / len(wins), 6) if wins else 0.0,
+            "avg_loss": round(sum(losses) / len(losses), 6) if losses else 0.0,
+        }
+
+    reasons, streak, worst = {}, 0, 0
+    for t in trades:
+        net = _num(t.get("net_pnl")) or 0.0
+        row = reasons.setdefault(str(t.get("exit_reason") or "-"), {"trades": 0, "net": 0.0})
+        row["trades"] += 1
+        row["net"] = round(row["net"] + net, 6)
+        streak = streak + 1 if net < 0 else 0
+        worst = max(worst, streak)
+    return {
+        "all": group(trades),
+        "long": group([t for t in trades if t.get("side") == "LONG"]),
+        "short": group([t for t in trades if t.get("side") == "SHORT"]),
+        "gross": total(trades, "gross_pnl"),
+        "commission": total(trades, "commission"),
+        "funding": total(trades, "funding"),
+        "reasons": dict(sorted(reasons.items(), key=lambda kv: kv[1]["net"])),
+        "max_loss_streak": worst,
+        "last": [
+            {"exit_time": t.get("exit_time"), "side": t.get("side"), "net": _num(t.get("net_pnl")),
+             "entry_price": _num(t.get("entry_price")), "exit_price": _num(t.get("exit_price")),
+             "reason": t.get("exit_reason")}
+            for t in reversed(trades[-5:])
+        ],
+    }
 
 
 def _recent_events(path, limit):
@@ -106,6 +168,8 @@ def _event_text(event):
 
 def _scope_label(cfg):
     scope = cfg.get("scan_scope")
+    if scope == "tradfi_auto":
+        return "자동 탐색 (코인만)" if cfg.get("auto_crypto_only") else "자동 탐색 (코인+주식)"
     if scope == "alts":
         return f"알트 상위{cfg.get('alt_universe_size', 50)}"
     if scope == "single":
@@ -125,6 +189,8 @@ def strategy_snapshots(root, config, *, now=None, events=5):
             label = f"{cfg.get('fast_period', 3)}/{cfg.get('slow_period', 200)} SMA 크로스 (/btcmacross)"
         elif key == "ma_cross":
             label = f"{cfg.get('fast_period', 3)}/{cfg.get('slow_period', 120)} SMA C (/macross)"
+        elif key == "tradfi_ma":
+            label = f"{cfg['ma_text']} 정배열 (/tradfi)"
         else:
             label = "BTC 눌림목"
         mode = "LIVE" if cfg.get("trading_mode") == "LIVE" else "DRY_RUN"
@@ -187,8 +253,10 @@ def strategy_snapshots(root, config, *, now=None, events=5):
                 for e in _recent_events(base / f"{network}_events.jsonl", events)
             ],
         )
+        if key == "tradfi_ma":
+            item["stats"] = trade_stats(trades)
         rows.append(item)
     return rows
 
 
-__all__ = ("exchange_network", "strategy_snapshots")
+__all__ = ("exchange_network", "strategy_snapshots", "trade_stats")

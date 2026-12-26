@@ -966,3 +966,129 @@ async fn filtered_signal_leaves_a_skip_event() {
     let line = screen.lines().find(|l| l.starts_with("최근 신호")).unwrap();
     assert!(line.contains("ETHUSDT LONG 신호 ("), "{line}");
 }
+
+// ------------------------------------------------- audit 2026-12-26
+
+fn closed_trade(id: &str, mode: &str, exit_ms: i64, net: &str) -> Map<String, Value> {
+    let at = tbot::strategy::service::iso_ms(exit_ms);
+    json!({
+        "trade_id": id, "mode": mode, "network": "mainnet", "status": "CLOSED",
+        "side": "LONG", "entry_time": at, "exit_time": at, "net_pnl": net,
+    })
+    .as_object()
+    .unwrap()
+    .clone()
+}
+
+/// Three losses in a row stop new entries for the day, with one SKIP event for
+/// the status screen; the next day entries resume by themselves.
+#[tokio::test]
+async fn losing_streak_stops_entries_until_tomorrow() {
+    for live in [true, false] {
+        let root = temp_dir(&format!("tradfi_streak_{live}"));
+        let mut h = cross_harness(&root, live, json!({}));
+        let mode = if live { "LIVE" } else { "DRY_RUN" };
+        {
+            let ledger = h.service.ledger("mainnet").unwrap();
+            let l = ledger.lock().unwrap();
+            for i in 1..=3 {
+                let t = closed_trade(&format!("t{i}"), mode, h.now_ms - i * 1_000, "-0.01");
+                l.upsert_trade(&t).unwrap();
+            }
+        }
+        for _ in 0..2 {
+            let r = h.run().await;
+            assert_eq!(r["action"], json!("blocked"), "live={live} {r}");
+        }
+        assert!(trade_of(&h, live).is_null());
+        assert!(h.fake.orders.lock().unwrap().is_empty());
+        let status = h.service.status().await.unwrap();
+        let screen = tbot::app::telegram_tradfi::tradfi_status_text(&status);
+        assert!(
+            screen.contains("최근 판단: 손실 정지 중 — 오늘 3연패"),
+            "{screen}"
+        );
+        fn texts(dir: &std::path::Path) -> String {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| match p.is_dir() {
+                    true => texts(&p),
+                    false if p.extension().is_some_and(|x| x == "jsonl") => {
+                        std::fs::read_to_string(p).unwrap()
+                    }
+                    false => String::new(),
+                })
+                .collect()
+        }
+        let events = texts(&root);
+        assert_eq!(events.matches("LOSS_STREAK_LIMIT").count(), 1, "{events}");
+
+        h.advance_ms(24 * H1);
+        let r = h.run().await;
+        assert_ne!(r["action"], json!("blocked"), "live={live} {r}");
+    }
+}
+
+/// With both guards switched off the same history does not block.
+#[tokio::test]
+async fn loss_guards_off_do_not_block() {
+    let root = temp_dir("tradfi_guards_off");
+    let h = cross_harness(
+        &root,
+        false,
+        json!({"guard_daily_loss_pct": 0, "guard_loss_streak": 0}),
+    );
+    {
+        let ledger = h.service.ledger("mainnet").unwrap();
+        let l = ledger.lock().unwrap();
+        for i in 1..=5 {
+            let t = closed_trade(&format!("t{i}"), "DRY_RUN", h.now_ms - i * 1_000, "-9");
+            l.upsert_trade(&t).unwrap();
+        }
+    }
+    let r = h.run().await;
+    assert_eq!(r["action"], json!("entered"), "{r}");
+}
+
+/// No market entry once the price ran more than 0.3% past the signal close; a
+/// better price than the signal is fine.
+#[tokio::test]
+async fn entry_is_dropped_when_the_price_ran_away() {
+    let root = temp_dir("tradfi_chase");
+    let h = tradfi_only(&root, "mainnet", "XAG");
+    h.fake.inner.state.lock().unwrap().wallet = 40.0;
+    let cfg = h.service.config();
+    let check = |side: &'static str, close: f64| {
+        let (svc, cfg) = (&h.service, cfg.clone());
+        async move {
+            let signal = json!({
+                "market_id": "XAGUSDT", "ccxt_symbol": "XAG/USDT:USDT",
+                "side": side, "close": close, "atr": close * 0.02,
+            });
+            svc.pre_trade_validation("mainnet", &cfg, "LIVE", &signal)
+                .await
+                .unwrap()
+        }
+    };
+    let (_, _, ctx) = check("LONG", 30.0).await;
+    let mark: f64 = match &ctx["mark_price"] {
+        Value::String(s) => s.parse().unwrap(),
+        v => v.as_f64().unwrap(),
+    };
+    for (side, close, dropped) in [
+        ("LONG", mark / 1.005, true),
+        ("LONG", mark / 1.002, false),
+        ("LONG", mark * 1.02, false),
+        ("SHORT", mark * 1.005, true),
+        ("SHORT", mark / 1.02, false),
+    ] {
+        let (decision, reason, _) = check(side, close).await;
+        assert_eq!(
+            reason.starts_with("ENTRY_PRICE_MOVED"),
+            dropped,
+            "{side} {close} {reason}"
+        );
+        assert_eq!(decision.is_none(), dropped, "{side} {close} {reason}");
+    }
+}

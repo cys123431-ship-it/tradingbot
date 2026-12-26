@@ -303,6 +303,43 @@ pub fn auto_market_ok(tradfi: bool, underlying_type: &str, base: &str) -> bool {
 /// more than the fixed size (margin_fraction x leverage). A size below the
 /// exchange minimum is skipped, never raised.
 pub const RISK_CHOICES: &[i64] = &[1, 2, 3];
+
+/// Loss guards (audit 2026-12-26). They use keys of their own: a section saved
+/// by an older version carries `daily_loss_limit_pct`/`max_loss_streak` = 0,
+/// which would otherwise keep the guards off. 0 = off.
+pub const GUARD_DAILY_KEY: &str = "guard_daily_loss_pct";
+pub const GUARD_STREAK_KEY: &str = "guard_loss_streak";
+pub const GUARD_DAILY_CHOICES: &[i64] = &[0, 3, 5, 10];
+pub const GUARD_STREAK_CHOICES: &[i64] = &[0, 2, 3, 5];
+pub const DEFAULT_GUARD_DAILY: i64 = 5;
+pub const DEFAULT_GUARD_STREAK: i64 = 3;
+
+/// (daily loss %, losing streak) in force; unknown values fall back to the defaults.
+pub fn loss_guards_of(cfg: &Value) -> (i64, i64) {
+    let pick = |key: &str, choices: &[i64], default: i64| {
+        i64_of(cfg.get(key))
+            .filter(|v| choices.contains(v))
+            .unwrap_or(default)
+    };
+    (
+        pick(GUARD_DAILY_KEY, GUARD_DAILY_CHOICES, DEFAULT_GUARD_DAILY),
+        pick(GUARD_STREAK_KEY, GUARD_STREAK_CHOICES, DEFAULT_GUARD_STREAK),
+    )
+}
+
+/// A market entry is dropped when the mark price already moved this many % past
+/// the signal close in the entry direction (audit 2026-12-26).
+pub const MAX_ENTRY_CHASE_PCT: f64 = 0.3;
+
+/// % the price moved past the signal close in the entry direction (negative =
+/// a better price than the signal); None without a usable close.
+pub fn entry_chase_pct(side: &str, signal_close: f64, price: f64) -> Option<f64> {
+    if !(signal_close > 0.0 && price > 0.0) {
+        return None;
+    }
+    let moved = (price / signal_close - 1.0) * 100.0;
+    Some(if side == "SHORT" { -moved } else { moved })
+}
 pub const DEFAULT_RISK_PCT: i64 = 2;
 pub const RISK_ATR_PERIOD: usize = 14;
 pub const RISK_ATR_MULT: f64 = 2.0;
@@ -679,6 +716,7 @@ pub fn normalize_tradfi_config(raw: Option<&Value>) -> Value {
     let eff_bars = i64_of(supplied.get("efficiency_bars"))
         .filter(|n| eff_bars_allowed(*n))
         .unwrap_or(SCAN_DEFAULT_BARS as i64);
+    let (guard_daily, guard_streak) = loss_guards_of(&Value::Object(supplied.clone()));
     let min_eff = supplied
         .get("auto_min_efficiency")
         .and_then(|v| {
@@ -737,6 +775,10 @@ pub fn normalize_tradfi_config(raw: Option<&Value>) -> Value {
         map.insert("auto_crypto_only".into(), Value::Bool(auto_crypto_only));
         map.insert("risk_sizing_enabled".into(), Value::Bool(risk_on));
         map.insert("auto_min_efficiency".into(), json!(min_eff));
+        map.insert(GUARD_DAILY_KEY.into(), json!(guard_daily));
+        map.insert(GUARD_STREAK_KEY.into(), json!(guard_streak));
+        map.insert("daily_loss_limit_pct".into(), json!(guard_daily));
+        map.insert("max_loss_streak".into(), json!(guard_streak));
         map.insert("pk_filter_pct".into(), json!(pk_pct));
         if pk_pct != 0 {
             // PK_BARS + PK_WINDOW (520) closed bars are needed; overrides
@@ -828,8 +870,6 @@ fn apply_fixed(
         "rotate_after_exit": false,
         "min_balance_usdt": 0,
         "min_equity_usdt": MIN_EQUITY_USDT,
-        "daily_loss_limit_pct": 0,
-        "max_loss_streak": 0,
     });
     if let Some(obj) = fixed.as_object() {
         for (k, v) in obj {
@@ -1067,6 +1107,43 @@ mod tests {
         let a = atr_closed(&rows, 29_500, 1000).unwrap();
         assert!((a - 2.0).abs() < 1e-9, "{a}");
         assert_eq!(atr_closed(&rows[..10], 99_000, 1000), None);
+    }
+
+    /// Audit 2026-12-26: the loss guards are on by default, also for a section
+    /// saved by an older version (which stored both shared keys as 0).
+    #[test]
+    fn loss_guards_default_on_and_can_be_turned_off() {
+        let old = json!({"daily_loss_limit_pct": 0, "max_loss_streak": 0});
+        let cfg = normalize_tradfi_config(Some(&old));
+        assert_eq!(cfg["daily_loss_limit_pct"], json!(5));
+        assert_eq!(cfg["max_loss_streak"], json!(3));
+        let off = json!({"guard_daily_loss_pct": 0, "guard_loss_streak": 0});
+        let cfg = normalize_tradfi_config(Some(&off));
+        assert_eq!(cfg["daily_loss_limit_pct"], json!(0));
+        assert_eq!(cfg["max_loss_streak"], json!(0));
+        // normalizing twice keeps the choice; unknown values use the default
+        let cfg = normalize_tradfi_config(Some(&cfg));
+        assert_eq!(loss_guards_of(&cfg), (0, 0));
+        let bad = json!({"guard_daily_loss_pct": 7, "guard_loss_streak": "x"});
+        assert_eq!(loss_guards_of(&bad), (5, 3));
+    }
+
+    #[test]
+    fn entry_chase_counts_only_the_bad_direction() {
+        let near = |v: Option<f64>, want: f64| (v.unwrap() - want).abs() < 1e-9;
+        assert!(near(entry_chase_pct("LONG", 100.0, 100.5), 0.5));
+        assert!(near(entry_chase_pct("SHORT", 100.0, 100.5), -0.5));
+        assert!(near(entry_chase_pct("SHORT", 100.0, 99.0), 1.0));
+        assert!(entry_chase_pct("LONG", 0.0, 100.0).is_none());
+    }
+
+    /// The widest stop must fire well before an isolated liquidation: at most
+    /// 60% of the way, with a 2.5% maintenance margin rate.
+    #[test]
+    fn emergency_stop_fires_well_before_liquidation() {
+        let stop = EMERGENCY_STOP_ROI as f64 / 100.0 / LEVERAGE as f64;
+        let liquidation = 1.0 / LEVERAGE as f64 - 0.025;
+        assert!(stop <= 0.6 * liquidation, "{stop} vs {liquidation}");
     }
 
     #[test]

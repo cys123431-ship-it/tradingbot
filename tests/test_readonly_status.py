@@ -158,3 +158,30 @@ def test_retired_python_bot_hides_its_stale_state(tmp_path, monkeypatch):
     assert "⚠️ 파이썬 봇: 꺼둠 설정인데 1개 실행 중" in status.render(report)
     report["tbot"]["heartbeat_age_sec"] = 900
     assert "러스트 봇: 확인 필요" in status.render(report)
+
+
+def test_tradfi_row_splits_sides_costs_and_exit_reasons(tmp_path):
+    base = tmp_path / "runtime" / "tradfi_ma"
+    ledger = StrategyLedger(base / "mainnet_trades.sqlite3", base / "mainnet_events.jsonl")
+    rows = (("a", "LONG", "1.0", "0.1", "0.9", "PROFIT_LOCK"), ("b", "SHORT", "-0.5", "0.1", "-0.6", "CROSS_EXIT"),
+            ("c", "SHORT", "-0.2", "0.1", "-0.3", "CROSS_EXIT"))
+    for i, (trade_id, side, gross, fee, net, reason) in enumerate(rows):
+        at = f"2026-10-27T0{i}:00:00+00:00"
+        ledger.upsert_trade({"trade_id": trade_id, "mode": "LIVE", "network": "mainnet", "status": "CLOSED",
+                             "side": side, "entry_time": at, "exit_time": at, "entry_price": "10", "exit_price": "11",
+                             "gross_pnl": gross, "commission": fee, "funding": "0", "net_pnl": net, "exit_reason": reason})
+    ledger.close()
+    config = _config()
+    config["tradfi_ma"] = {"enabled": True, "trading_mode": "LIVE", "auto_scan": True, "auto_crypto_only": True,
+                           "timeframe": "3m", "ma_slow_period": 120, "align_slow_enabled": False, "entry_mode": "trend"}
+    item = {r["key"]: r for r in strategy_snapshots(tmp_path, config, now=NOW)}["tradfi_ma"]
+    assert item["label"] == "1/120 정배열 (/tradfi)" and item["scope"] == "자동 탐색 (코인만)" and item["enabled"]
+    stats = item["stats"]
+    assert stats["long"] == {"trades": 1, "wins": 1, "net": 0.9, "avg_win": 0.9, "avg_loss": 0.0}
+    assert stats["short"]["trades"] == 2 and stats["short"]["net"] == -0.9 and stats["short"]["avg_loss"] == -0.45
+    assert stats["commission"] == 0.3 and stats["gross"] == 0.3 and stats["max_loss_streak"] == 2
+    assert stats["reasons"]["CROSS_EXIT"] == {"trades": 2, "net": -0.9}
+    text = "\n".join(status._stats_lines(stats))
+    assert "롱 1회 승률 100% +0.90 · 숏 2회 승률 0% -0.90 · 최대 2연패" in text
+    assert "수수료 -0.30" in text and "CROSS_EXIT 2회 -0.90" in text
+    json.dumps(item)

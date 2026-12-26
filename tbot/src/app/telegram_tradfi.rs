@@ -474,6 +474,11 @@ fn guard_line() -> String {
     )
 }
 
+fn loss_stop_text(cfg: &Value) -> String {
+    let (daily, streak) = config_tradfi::loss_guards_of(cfg);
+    crate::app::telegram_bot::loss_guard_rule(daily, streak)
+}
+
 /// SMA120 in the entry alignment (default on).
 fn slow_on(cfg: &Value) -> bool {
     cfg_get(cfg, "align_slow_enabled")
@@ -540,9 +545,18 @@ fn event_text(v: &Value) -> Option<String> {
     let (side, market) = (get("side"), get("market_id"));
     let what = if let Some(rest) = reason.strip_prefix("NO_SIGNAL") {
         format!("신호 없음{rest}")
-    } else if let Some(rest) = reason
-        .strip_prefix("PARKINSON_FILTER: ")
-        .or_else(|| reason.strip_prefix("EFFICIENCY_FILTER: "))
+    } else if let Some(rest) = ["DAILY_LOSS_LIMIT: ", "LOSS_STREAK_LIMIT: "]
+        .iter()
+        .find_map(|p| reason.strip_prefix(p))
+    {
+        format!("손실 정지 중 — {rest}")
+    } else if let Some(rest) = [
+        "PARKINSON_FILTER: ",
+        "EFFICIENCY_FILTER: ",
+        "ENTRY_PRICE_MOVED: ",
+    ]
+    .iter()
+    .find_map(|p| reason.strip_prefix(p))
     {
         format!("건너뜀 — {rest}")
     } else if !reason.is_empty() {
@@ -664,6 +678,7 @@ pub fn tradfi_status_text(status: &Value) -> String {
         exit_rule_text(&cfg),
         format!("수익잠금: {}", lock_text(&cfg)),
         guard_line(),
+        format!("손실 정지: {}", loss_stop_text(&cfg)),
         format!(
             "레버리지 {leverage}x ISOLATED 고정 · {} · 비상손절: {stop_text}",
             match risk_text(&cfg) {
@@ -835,6 +850,31 @@ pub fn tradfi_keyboard(cfg: &Value, confirm: Option<(&str, &str)>) -> Value {
         })
         .collect();
     rows.push(risk_row);
+    let (daily, streak) = config_tradfi::loss_guards_of(cfg);
+    rows.push(
+        config_tradfi::GUARD_DAILY_CHOICES
+            .iter()
+            .map(|n| {
+                let label = match n {
+                    0 => "⛔ 하루손실 끔".to_string(),
+                    n => format!("하루 -{n}%"),
+                };
+                markup_button(mark(daily == *n, &label), format!("tf:dloss:{n}"))
+            })
+            .collect(),
+    );
+    rows.push(
+        config_tradfi::GUARD_STREAK_CHOICES
+            .iter()
+            .map(|n| {
+                let label = match n {
+                    0 => "⛔ 연패정지 끔".to_string(),
+                    n => format!("{n}연패"),
+                };
+                markup_button(mark(streak == *n, &label), format!("tf:streak:{n}"))
+            })
+            .collect(),
+    );
     let plock = lock_on(cfg);
     rows.push(vec![
         markup_button(mark(plock, "🔒 수익잠금 켬"), "tf:plock:on"),
@@ -1872,6 +1912,36 @@ impl<A: EngineApi + 'static> TelegramBot<A> {
             let status_text = self.tf_status_text().await;
             return (
                 format!("{head}{tail}\n\n{status_text}"),
+                self.tf_keyboard().await,
+            );
+        }
+        let guard = match action.split_once(':') {
+            Some(("dloss", v)) => Some((
+                config_tradfi::GUARD_DAILY_KEY,
+                config_tradfi::GUARD_DAILY_CHOICES,
+                v,
+            )),
+            Some(("streak", v)) => Some((
+                config_tradfi::GUARD_STREAK_KEY,
+                config_tradfi::GUARD_STREAK_CHOICES,
+                v,
+            )),
+            _ => None,
+        };
+        if let Some((key, choices, v)) = guard {
+            let Some(n) = v.parse::<i64>().ok().filter(|n| choices.contains(n)) else {
+                return (self.tf_status_text().await, self.tf_keyboard().await);
+            };
+            if let Err(e) = self.tf_set(key, json!(n)).await {
+                return (engine_error_text(&e), tradfi_keyboard(&cfg, None));
+            }
+            let now = fetch_config(self).await;
+            let status_text = self.tf_status_text().await;
+            return (
+                format!(
+                    "⛔ 손실 정지: {}\n신규 진입만 멈추고 보유 포지션은 그대로 관리합니다.\n\n{status_text}",
+                    loss_stop_text(&now)
+                ),
                 self.tf_keyboard().await,
             );
         }
@@ -2980,6 +3050,37 @@ mod tests {
             vec![
                 json!({"auto_crypto_only": true}),
                 json!({"auto_crypto_only": false})
+            ]
+        );
+    }
+
+    /// ⛔ loss-stop buttons (audit 2026-12-26): on by default, 0 = off.
+    #[tokio::test]
+    async fn loss_stop_buttons() {
+        let fake = Fake::new();
+        let b = bot(&fake);
+        let (text, kb) = b.handle_tradfi_action("dloss:10").await;
+        assert!(text.contains("시작 잔고의 -10% 이상"), "{text}");
+        let on = |kb: &Value, d: &str| {
+            callbacks(kb)
+                .iter()
+                .any(|(t, c)| t.starts_with("✅") && c == d)
+        };
+        assert!(on(&kb, "tf:dloss:10") && on(&kb, "tf:streak:3"));
+        let (text, kb) = b.handle_tradfi_action("streak:0").await;
+        assert!(!text.contains("연패"), "{text}");
+        assert!(on(&kb, "tf:streak:0"));
+        let (text, _) = b.handle_tradfi_action("dloss:0").await;
+        assert!(text.starts_with("⛔ 손실 정지: 끔"), "{text}");
+        // unknown values are not stored
+        b.handle_tradfi_action("dloss:7").await;
+        b.handle_tradfi_action("streak:x").await;
+        assert_eq!(
+            fake.sets(),
+            vec![
+                json!({"guard_daily_loss_pct": 10}),
+                json!({"guard_loss_streak": 0}),
+                json!({"guard_daily_loss_pct": 0}),
             ]
         );
     }

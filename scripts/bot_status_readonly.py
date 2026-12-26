@@ -428,6 +428,29 @@ def _fmt(value, digits=2, sign=False):
     return f"{number:+.{digits}f}" if sign else f"{number:.{digits}f}"
 
 
+def _stats_lines(stats):
+    if not stats or not stats["all"]["trades"]:
+        return []
+
+    def side(name, row):
+        rate = row["wins"] / row["trades"] * 100 if row["trades"] else 0.0
+        return f"{name} {row['trades']}회 승률 {rate:.0f}% {_fmt(row['net'], 2, True)}"
+
+    whole = stats["all"]
+    lines = [
+        f"  {side('롱', stats['long'])} · {side('숏', stats['short'])} · 최대 {stats['max_loss_streak']}연패",
+        f"  비용 전 {_fmt(stats['gross'], 2, True)} · 수수료 -{_fmt(abs(stats['commission']))} · 펀딩 {_fmt(stats['funding'], 2, True)}"
+        f" · 평균 이익 {_fmt(whole['avg_win'], 3, True)} / 손실 {_fmt(whole['avg_loss'], 3, True)}",
+        "  청산 이유: " + " · ".join(f"{redact(k)} {v['trades']}회 {_fmt(v['net'], 2, True)}" for k, v in stats["reasons"].items()),
+    ]
+    for t in stats["last"]:
+        lines.append(
+            f"  {_kst(t['exit_time'])} {t['side']} {t['entry_price']} → {t['exit_price']} "
+            f"{_fmt(t['net'], 4, True)} ({redact(t['reason'] or '-')})"
+        )
+    return lines
+
+
 def render(report):
     lines = [f"🤖 봇 상태 ({_kst(report['generated_at'])} KST)"]
     proc = report["process"]
@@ -565,6 +588,7 @@ def render(report):
             f"  오늘 {item['today_trades']}회 {_fmt(item['today_pnl'], 4, True)} · 누적 {item['total_trades']}회 "
             f"(승 {item['wins']}) {_fmt(item['total_pnl'], 4, True)} USDT"
         )
+        lines.extend(_stats_lines(item.get("stats")))
         if item.get("last_error"):
             lines.append(f"  최근 오류: {redact(item['last_error'])}")
         for event in item.get("recent", [])[:5]:

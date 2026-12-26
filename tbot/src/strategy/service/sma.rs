@@ -59,6 +59,8 @@ const MIN_EQUITY_BLOCK: &str = "MIN_EQUITY";
 const MIN_EQUITY_NOTICE_KEY: &str = "min_equity";
 const DAILY_LOSS_BLOCK: &str = "DAILY_LOSS_LIMIT";
 const LOSS_STREAK_BLOCK: &str = "LOSS_STREAK_LIMIT";
+/// The price ran away from the signal close before the order (/tradfi).
+const ENTRY_CHASE_BLOCK: &str = "ENTRY_PRICE_MOVED";
 const STOP_MA_UNAVAILABLE: &str = "STOP_MA_UNAVAILABLE";
 
 // Skip reasons tied to a single coin: the scan tries the next candidate.
@@ -2174,8 +2176,23 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
                 let guard = self.loss_guard(network, &cfg, mode, wallet)?;
                 if !guard.is_empty() {
                     self.notify_loss_guard(&guard).await;
+                    // once per reason: the status screen shows the last SKIP event
+                    if state.get("last_guard").and_then(|v| v.as_str()) != Some(guard.as_str()) {
+                        state.insert("last_guard".to_string(), Value::String(guard.clone()));
+                        self.save_state(network, mode, state)?;
+                        self.ledger(network)?.lock().unwrap().event(
+                            "SKIP",
+                            Map::from_iter([
+                                ("mode".to_string(), Value::String(mode.to_string())),
+                                ("network".to_string(), Value::String(network.to_string())),
+                                ("skip_reason".to_string(), Value::String(guard.clone())),
+                            ]),
+                        );
+                    }
                     return Ok(json!({"action": "blocked", "reason": guard}));
                 }
+                // lifted (next day): the same text tomorrow is a new event
+                state.remove("last_guard");
             }
         }
         if cfg.get("scan_scope").and_then(|v| v.as_str()) == Some(ALL_SCOPE) {
@@ -2764,6 +2781,10 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
                 self.notify_loss_guard(&reason).await;
                 return Ok(json!({"action": "blocked", "reason": reason}));
             }
+            if reason.starts_with(ENTRY_CHASE_BLOCK) {
+                // can repeat every bar in trend mode: shown on the status screen only
+                return Ok(json!({"action": "skip", "reason": reason}));
+            }
             let market = signal
                 .get("market_id")
                 .map(py_string)
@@ -2894,6 +2915,25 @@ impl<E: FuturesExchange + 'static> SmaCrossService<E> {
         if price.is_zero() {
             // Python raises decimal.DivisionByZero here; never panic in Rust.
             return Err(ServiceError::new("DivisionByZero", "mark price is zero"));
+        }
+        if self.variant == Variant::TradFi {
+            use crate::strategy::config_tradfi as tf;
+            let side = signal.get("side").and_then(|v| v.as_str()).unwrap_or("");
+            let close = as_f64(signal.get("close")).unwrap_or(0.0);
+            if let Some(moved) = tf::entry_chase_pct(side, close, dec_to_f64(price)) {
+                if moved > tf::MAX_ENTRY_CHASE_PCT {
+                    return Ok((
+                        None,
+                        format!(
+                            "{ENTRY_CHASE_BLOCK}: {market_id} {side} 신호가 {} → 현재가 {} ({moved:.2}% 불리, 한도 {}%)",
+                            format_f64(close),
+                            format_f64(dec_to_f64(price)),
+                            tf::MAX_ENTRY_CHASE_PCT
+                        ),
+                        context,
+                    ));
+                }
+            }
         }
         let leverage = py_dec(cfg.get("leverage"))?;
         if leverage.is_zero() {

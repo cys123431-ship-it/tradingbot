@@ -793,8 +793,13 @@ fn loss_guard_label(cfg: &Value) -> String {
 }
 
 fn loss_guard_text(cfg: &Value) -> String {
-    let daily = cfg_int(cfg, "daily_loss_limit_pct", 0);
-    let streak = cfg_int(cfg, "max_loss_streak", 0);
+    loss_guard_rule(
+        cfg_int(cfg, "daily_loss_limit_pct", 0),
+        cfg_int(cfg, "max_loss_streak", 0),
+    )
+}
+
+pub(crate) fn loss_guard_rule(daily: i64, streak: i64) -> String {
     if daily == 0 && streak == 0 {
         return "끔".to_string();
     }
